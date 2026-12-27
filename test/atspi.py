@@ -42,6 +42,11 @@ if __name__ == "__main__":
         command = request["command"]
         reply = {"id": request["id"], "ok": True, "output": None}
         if command == "list_windows":
+            assert request["id"] == 1
+            if data.get("requested_app") == "noTEBook":
+                assert data == {"requested_app": "noTEBook", "requested_title": "Public"}
+            else:
+                assert data in ({"requested_app": "Blocked"}, {"requested_app": "Missing"})
             reply["output"] = windows
         elif data["window"]["id"] == 4:
             reply.update(ok=False, error="User denied window access")

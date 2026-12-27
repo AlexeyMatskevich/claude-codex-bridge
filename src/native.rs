@@ -1,6 +1,7 @@
 //! One consent-gated AT-SPI helper, one window and one job.
 use crate::Control;
 use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -37,13 +38,19 @@ pub fn packaged(launcher: &Path) -> Result<(std::path::PathBuf, std::path::PathB
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 const MAX_VIEW: usize = 48 * 1024;
 
+#[derive(Deserialize, PartialEq)]
+struct Window {
+    id: u64,
+    app: String,
+    trusted_app: Option<String>,
+}
+
 pub struct Native {
     child: Child,
     responses: Receiver<Vec<u8>>,
     seq: u64,
     ready: bool,
-    window: u64,
-    app: String,
+    window: Option<Window>,
     targets: HashMap<String, Vec<&'static str>>,
 }
 
@@ -59,15 +66,29 @@ impl Drop for Native {
     }
 }
 
-fn select_window(windows: &Value, app: &str, title: Option<&str>) -> Result<u64> {
+fn matches_app(window: &Value, requested: &str) -> bool {
+    let Some(name) = window["app"].as_str() else {
+        return false;
+    };
+    let actual = name.to_lowercase();
+    // The helper verifies the process. A title or generic toolkit name
+    // cannot establish which application owns the window.
+    actual == requested
+        || matches!(
+            (requested, actual.as_str(), window["trusted_app"].as_str()),
+            ("obsidian", "electron", Some("obsidian"))
+                | ("chrome", "google chrome", Some("chrome"))
+        )
+}
+
+fn select_window(windows: &Value, app: &str, title: Option<&str>) -> Result<Window> {
     let windows = windows.as_array().context("Invalid window inventory")?;
+    let app = app.to_lowercase();
     let title = title.map(str::to_lowercase);
     let matches: Vec<_> = windows
         .iter()
         .filter(|w| {
-            w["app"]
-                .as_str()
-                .is_some_and(|name| name.to_lowercase() == app)
+            matches_app(w, &app)
                 && title.as_ref().is_none_or(|part| {
                     w["title"]
                         .as_str()
@@ -89,10 +110,9 @@ fn select_window(windows: &Value, app: &str, title: Option<&str>) -> Result<u64>
             *only
         }
     };
-    selected["id"]
-        .as_u64()
-        .filter(|id| *id > 0)
-        .context("Invalid window ID")
+    let window = Window::deserialize(selected).context("Invalid native window")?;
+    ensure!(window.id > 0, "Invalid window ID");
+    Ok(window)
 }
 
 impl Native {
@@ -156,8 +176,7 @@ impl Native {
             responses,
             seq: 0,
             ready: true,
-            window: 0,
-            app: app.to_lowercase(),
+            window: None,
             targets: HashMap::new(),
         };
         thread::spawn(move || {
@@ -176,8 +195,12 @@ impl Native {
                 }
             }
         });
-        let inventory = native.request("list_windows", json!({}), ctl)?;
-        native.window = select_window(&inventory, &native.app, title)?;
+        let mut selector = json!({"requested_app":app});
+        if let Some(part) = title {
+            selector["requested_title"] = json!(part);
+        }
+        let inventory = native.request("list_windows", selector, ctl)?;
+        native.window = Some(select_window(&inventory, app, title)?);
         Ok(native)
     }
 
@@ -235,18 +258,17 @@ impl Native {
 
     pub fn act(&mut self, action: &Value, ctl: &mut Control<'_>) -> Result<Value> {
         let targets = std::mem::take(&mut self.targets);
-        let mut input = json!({"window":{"id":self.window}});
+        let id = self.window.as_ref().context("Missing native window")?.id;
+        let mut input = json!({"window":{"id":id}});
         let op = action["action"].as_str().context("Missing native action")?;
         match op {
             "view" => {
                 let mut state = self.request("get_window_state", input, ctl)?;
                 self.ready = false;
+                let observed =
+                    Window::deserialize(&state["window"]).context("Invalid native window")?;
                 ensure!(
-                    state["window"]["id"] == self.window
-                        && state["window"]["app"]
-                            .as_str()
-                            .is_some_and(|name| name.to_lowercase() == self.app)
-                        && state["ax_tree_source"] == "at_spi",
+                    self.window.as_ref() == Some(&observed) && state["ax_tree_source"] == "at_spi",
                     "Unexpected native window"
                 );
                 // Don't echo the OS window title. Only the selected window's
@@ -375,5 +397,28 @@ impl View {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_require_verified_identity_and_matching_application() {
+        for (app, alias) in [("electron", "obsidian"), ("Google Chrome", "chrome")] {
+            let mut windows = json!([{"id":7, "app":app, "title":alias}]);
+            assert!(select_window(&windows, app, None).is_ok());
+            assert!(select_window(&windows, alias, Some(alias)).is_err());
+            windows[0]["trusted_app"] = json!("other");
+            assert!(select_window(&windows, alias, None).is_err());
+            windows[0]["trusted_app"] = json!(alias);
+            let selected = select_window(&windows, &alias.to_uppercase(), None).unwrap();
+            assert_eq!(selected.id, 7);
+            assert_eq!(selected.app, app);
+            assert!(select_window(&windows, alias, Some("other")).is_err());
+            windows[0]["app"] = json!("other");
+            assert!(select_window(&windows, alias, None).is_err());
+        }
     }
 }
