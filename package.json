@@ -1,0 +1,12 @@
+{
+  "name": "claude-codex-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Delegate from Claude to local Codex threads over MCP stdio",
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "start": "node src/bridge.mjs",
+    "test": "node --check src/worker.mjs && node --test test/*.test.mjs"
+  }
+}

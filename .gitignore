@@ -1,0 +1,8 @@
+*
+!/.gitignore
+!/README.md
+!/package.json
+!/src/
+!/src/*.mjs
+!/test/
+!/test/*.mjs
