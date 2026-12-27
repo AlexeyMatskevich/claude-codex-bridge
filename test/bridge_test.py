@@ -13,6 +13,10 @@ import threading
 import unittest
 
 FIXTURE = Path(__file__).resolve().with_name("fixture.py")
+DRIVER = FIXTURE.with_name("atspi.py")
+NATIVE = ("--atspi", DRIVER, "--zenity", DRIVER)
+APP = {"app": "noTEBook", "window": "Public"}
+BROWSER = {"browser": "iab", "url": "https://example.org/"}
 
 
 class Client:
@@ -315,6 +319,131 @@ class BridgeTest(unittest.TestCase):
         key = {"job_id": first["job_id"]}
         call("cancel", key)
         self.assertEqual(call("result", key)["status"], "cancelled")
+
+    def test_computer_requires_opt_in_and_one_target(self):
+        ordinary = self.connect()
+        for args in (APP, BROWSER):
+            ordinary.call("delegate", {"task": "Read", **args}, fail=True)
+        client = self.connect(*NATIVE, "--browser-relay")
+        tools = client.rpc("tools/list")["result"]["tools"]
+        schema = {t["name"]: t["inputSchema"]["properties"] for t in tools}
+        for name in ("delegate", "audit", "first_use"):
+            for field in ("app", "window", "browser", "url"):
+                self.assertIn(field, schema[name])
+                self.assertNotIn(field, schema["review"])
+        session = client.call("delegate", {"task": "Read"})["session_id"]
+        for args in ({"window": "Public"}, {"browser": "chrome"}, {"url": BROWSER["url"]},
+                     {**APP, **BROWSER}, {**APP, "session_id": session},
+                     {**BROWSER, "url": "javascript:void(0)"}):
+            client.call("delegate", {"task": "Read", **args}, fail=True)
+        for extra in ({"text": "Hidden hint"}, {"image": "hint.png"}, {"interactive": True}):
+            client.call("first_use", {**APP, "goal": "Read", **extra}, fail=True)
+
+    def test_native_actions_and_isolation(self):
+        (self.root / "AGENTS.md").write_text("Unrelated background")
+        call = self.connect(*NATIVE).call
+        for name in ("delegate", "audit", "first_use"):
+            blind = name == "first_use"
+            job = call(name, {**APP, ("goal" if blind else "task"): "Fill out a form"})
+            self.assertEqual(job["status"], "completed")
+            data = json.loads(job["answer"])
+            self.assertEqual(data["computer"], "typed")
+            self.assertEqual(job["computer"], {"views": 3, "actions": 2, "last_step_view": True})
+            self.assertEqual(data["isolated"], blind)
+            if blind:
+                self.assertNotIn("session_id", job)
+                self.assertNotIn("Unrelated", job["answer"])
+                self.assertNotIn(APP["window"], str(data["input"]))
+        for app in ("Blocked", "Missing"):
+            call("delegate", {"task": "Read", "app": app}, fail=True)
+
+    def test_live_requires_fresh_view_and_consent(self):
+        client = self.connect(*NATIVE, "--no-projects")
+        (self.home / ".skip-refresh").touch()
+        failure = client.call("first_use", APP, fail=True)
+        self.assertIn("not verified", failure["error"])
+        (self.home / ".unsupported").touch()
+        refused = client.call("first_use", APP, fail=True)
+        self.assertIn("isolated", refused["error"])
+        self.assertFalse((self.home / ".material-received").exists())
+
+    def test_browser_round_trip_and_replay_protection(self):
+        for name, browser in (("delegate", "chrome"), ("first_use", "iab")):
+            client = self.connect("--browser-relay")
+            blind = name == "first_use"
+            target = {**BROWSER, "browser": browser}
+            job = client.call(name, {**target, ("goal" if blind else "task"): "Open a form"})
+            self.assertEqual(job["status"], "awaiting_browser")
+            self.assertEqual(job["browser"], browser)
+            self.assertEqual(job["url"], target["url"])
+            self.assertNotIn("action", job)
+            key = {"job_id": job["job_id"]}
+            step = {**key, "step_id": job["step_id"]}
+            reply = {**step, "text": "[7] button Open", "elements": ["7"]}
+            client.close()
+            self.connect().call("browser_reply", reply, fail=True)
+            self.connect().call("result", key, fail=True)
+            call = self.connect("--browser-relay").call
+            call("advance", reply, fail=True)
+            call("browser_reply", {**reply, "step_id": "wrong"}, fail=True)
+            self.assertEqual(call("result", key)["step_id"], step["step_id"])
+            call("browser_reply", reply, fail=True)
+            def claim(job):
+                to_claim = {**key, "step_id": job["step_id"]}
+                claimed = call("browser_claim", to_claim)
+                self.assertNotEqual(claimed["step_id"], job["step_id"])
+                call("browser_claim", to_claim, fail=True)
+                pending = call("result", key)
+                self.assertTrue(pending["claimed"])
+                self.assertNotIn("step_id", pending)
+                self.assertNotIn("action", pending)
+                return claimed
+            first = claim(job)
+            self.assertEqual(first["action"]["action"], "view")
+            reply["step_id"] = first["step_id"]
+            click = call("browser_reply", reply)
+            self.assertEqual(click["status"], "awaiting_browser")
+            click = claim(click)
+            self.assertNotIn("expectation", click["action"])
+            self.assertEqual(click["action"]["action"], "click")
+            self.assertEqual(click["action"]["element"], "7")
+            call("browser_reply", reply, fail=True)
+            view = call("browser_reply", {**key, "step_id": click["step_id"], "text": "Clicked"})
+            view = claim(view)
+            self.assertEqual(view["action"]["action"], "view")
+            end = call("browser_reply", {**key, "step_id": view["step_id"], "text": "Form"})
+            self.assertEqual(end["status"], "completed")
+            self.assertEqual(json.loads(end["answer"])["computer"], "opened")
+            self.assertEqual(end["computer"], {"views": 2, "actions": 1, "last_step_view": True})
+            self.assertEqual("session_id" not in end, blind)
+
+    def test_browser_claim_race(self):
+        a = self.connect("--browser-relay")
+        b = self.connect("--browser-relay")
+        job = a.call("delegate", {**BROWSER, "task": "Read"})
+        step = {"job_id": job["job_id"], "step_id": job["step_id"]}
+        for client in [a, b]:
+            client.send("tools/call", {"name": "browser_claim", "arguments": step})
+        responses = [json.loads(c.inbox.get(timeout=5))["result"] for c in [a, b]]
+        self.assertEqual(sum(not item["isError"] for item in responses), 1)
+        key = {"job_id": job["job_id"]}
+        a.call("cancel", key)
+        self.assertEqual(a.call("result", key)["status"], "cancelled")
+
+    def test_browser_denial_and_cancellation(self):
+        call = self.connect("--browser-relay").call
+        job = call("audit", {**BROWSER, "task": "Read"})
+        step = {"job_id": job["job_id"], "step_id": job["step_id"]}
+        call("browser_reply", step, fail=True)
+        step["step_id"] = call("browser_claim", step)["step_id"]
+        denied = call("browser_reply", {**step, "denied": True}, fail=True)
+        self.assertEqual(denied["status"], "failed")
+        job = call("first_use", {**BROWSER, "goal": "Read"})
+        key = {"job_id": job["job_id"]}
+        call("cancel", key)
+        self.assertEqual(call("result", key)["status"], "cancelled")
+        call("browser_claim", {**key, "step_id": job["step_id"]}, fail=True)
+        call("browser_reply", {**key, "step_id": job["step_id"], "text": "Open"}, fail=True)
 
 
 if __name__ == "__main__":

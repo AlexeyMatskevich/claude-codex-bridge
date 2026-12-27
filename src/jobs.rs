@@ -15,7 +15,9 @@ use uuid::Uuid;
 const COLUMNS: &str = "id AS job_id, kind, access, cwd, external, project_id, project_name,
     session AS session_id, turn AS turn_id, model, effort, activity,
     strftime('%Y-%m-%dT%H:%M:%fZ', created / 1000.0, 'unixepoch') AS started,
-    CASE WHEN status='running' AND kind='first_use' AND output IS NOT NULL
+    CASE WHEN status='running' AND output IS NOT NULL AND json_type(output,'$.browser')='text'
+         THEN 'awaiting_browser'
+         WHEN status='running' AND kind='first_use' AND output IS NOT NULL
          THEN 'awaiting_observation' ELSE status END AS status";
 
 fn now_ms() -> i64 {
@@ -138,6 +140,10 @@ impl Jobs {
             "{unavailable}"
         );
         let mut result = summary(row)?;
+        ensure!(
+            result["status"] != "awaiting_browser" || self.config.browser_relay,
+            "This job requires a browser relay."
+        );
         if let Some(output) = row.get::<_, Option<String>>("output")? {
             let output: Value = serde_json::from_str(&output)?;
             for (k, v) in output.as_object().context("Invalid job output")? {
@@ -345,6 +351,13 @@ impl Jobs {
             }
             thread::sleep(remaining.min(Duration::from_millis(250)));
         };
+        if result["status"] == "awaiting_browser" {
+            let fields = result.as_object_mut().context("Invalid pending action")?;
+            fields.remove("action");
+            if fields.get("claimed") == Some(&Value::Bool(true)) {
+                fields.remove("step_id");
+            }
+        }
         if let Some(answer) = result["answer"].as_str() {
             let offset = args["offset"].as_u64().unwrap_or(0) as usize;
             let size = args["max_chars"].as_u64().unwrap_or(12000) as usize;
@@ -441,6 +454,69 @@ impl Jobs {
         tx.execute(
             "INSERT INTO observations(job,payload) VALUES (?,?)",
             params![id, input.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET output=NULL,activity='in_progress',updated=? WHERE id=?",
+            params![now_ms(), id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn wait_browser(&self, id: &str, request: &Value) -> Result<()> {
+        ensure!(self.config.browser_relay, "Browser relay disabled");
+        let count = self.db.execute(
+            "UPDATE jobs SET updated=?,output=?,activity='awaiting_browser'
+             WHERE id=? AND status='running' AND output IS NULL
+             AND NOT EXISTS(SELECT 1 FROM observations WHERE job=?)",
+            params![now_ms(), request.to_string(), id, id],
+        )?;
+        ensure!(count == 1, "Job cannot accept another browser action.");
+        Ok(())
+    }
+
+    // Reserve once before revealing an action. Rotate the step ID and keep the
+    // reply ID out of all polls. A lost claim must never cause an implicit retry.
+    pub fn browser_claim(&self, id: &str, args: &Value) -> Result<Value> {
+        ensure!(self.config.browser_relay, "Browser relay disabled");
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let current = self.get(id)?;
+        ensure!(
+            current["status"] == "awaiting_browser"
+                && current["claimed"] != true
+                && current["step_id"] == args["step_id"],
+            "No pending step or already claimed. Never replay an action."
+        );
+        let step = Uuid::new_v4().to_string();
+        let changed=tx.execute(
+            "UPDATE jobs SET output=json_set(output,'$.claimed',json('true'),'$.step_id',?),updated=?
+             WHERE id=? AND status='running'",params![step,now_ms(),id])?;
+        ensure!(changed == 1, "Job no longer active");
+        tx.commit()?;
+        Ok(
+            json!({"job_id":id,"step_id":step,"action":current["action"],"url":current["url"],"browser":current["browser"]}),
+        )
+    }
+
+    pub fn browser_reply(&self, id: &str, args: &Value) -> Result<()> {
+        ensure!(self.config.browser_relay, "Browser relay disabled");
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let current = self.get(id)?;
+        ensure!(
+            current["status"] == "awaiting_browser"
+                && current["claimed"] == true
+                && current["step_id"] == args["step_id"],
+            "No matching browser action. Check result and do not repeat an action."
+        );
+        ensure!(
+            args["elements"].is_null()
+                || (current["action"]["action"] == "view" && args["denied"] != true),
+            "Element IDs apply only to a successful view."
+        );
+        let payload = json!({"denied":args["denied"] == true, "text":args["text"], "elements":args["elements"]});
+        tx.execute(
+            "INSERT INTO observations(job,payload) VALUES (?,?)",
+            params![id, payload.to_string()],
         )?;
         tx.execute(
             "UPDATE jobs SET output=NULL,activity='in_progress',updated=? WHERE id=?",

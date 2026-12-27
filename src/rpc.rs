@@ -1,4 +1,4 @@
-use crate::{command, Config, Control};
+use crate::{command, computer::Computer, Config, Control};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -38,7 +38,7 @@ impl Drop for Rpc {
 }
 
 impl Rpc {
-    pub fn start(config: &Config, cwd: &Path, isolated: bool) -> Result<Self> {
+    pub fn start(config: &Config, cwd: &Path, experimental: bool) -> Result<Self> {
         let mut child = command(&config.codex)
             .args(["app-server", "--stdio", "--disable", "apps"])
             .current_dir(cwd)
@@ -62,7 +62,7 @@ impl Rpc {
             seq: 0,
             early: VecDeque::new(),
         };
-        rpc.call("initialize",json!({"clientInfo":info(),"capabilities":{"experimentalApi":config.projects||isolated}}))?;
+        rpc.call("initialize",json!({"clientInfo":info(),"capabilities":{"experimentalApi":config.projects||experimental}}))?;
         rpc.send(&json!({"method":"initialized","params":{}}))?;
         Ok(rpc)
     }
@@ -83,7 +83,10 @@ impl Rpc {
         };
         let msg: Value = serde_json::from_str(&line).context("Invalid Codex response")?;
         if let (Some(id), Some(method)) = (msg.get("id"), msg["method"].as_str()) {
-            // Interactive grants and dynamic tool calls require a human client.
+            if method == "item/tool/call" {
+                return Ok(Some(msg));
+            }
+            // Other interactive grants require a human client.
             let reply = match method {
                 "item/permissions/requestApproval" => {
                     json!({"id":id,"result":{"permissions":{},"scope":"turn"}})
@@ -109,6 +112,14 @@ impl Rpc {
             let Some(mut msg) = self.receive()? else {
                 continue;
             };
+            if msg["method"] == "item/tool/call" {
+                if method == "turn/start" && self.early.len() < 64 {
+                    self.early.push_back(msg);
+                } else {
+                    self.unavailable(&msg)?;
+                }
+                continue;
+            }
             if msg["id"] == self.seq {
                 if let Some(error) = msg.get("error") {
                     let hint = if method.starts_with("project/") {
@@ -156,7 +167,17 @@ impl Rpc {
         Ok(items)
     }
 
-    pub fn turn(&mut self, review: bool, params: Value, ctl: &mut Control) -> Result<Value> {
+    fn unavailable(&mut self, msg: &Value) -> Result<()> {
+        self.send(&json!({"id":msg["id"],"result":{"success":false,"contentItems":[{"type":"inputText","text":"Tool unavailable for this turn."}]}}))
+    }
+
+    pub fn turn(
+        &mut self,
+        review: bool,
+        params: Value,
+        ctl: &mut Control,
+        mut computer: Option<Computer<'_>>,
+    ) -> Result<Value> {
         ctl.check("starting_turn")?;
         let thread_id = params["threadId"].clone();
         self.early.clear();
@@ -198,6 +219,28 @@ impl Rpc {
                 },
             };
             let p = &msg["params"];
+            if msg["method"] == "item/tool/call" {
+                if let Some(ui) = computer.as_mut().filter(|_| {
+                    !msg["id"].is_null()
+                        && p["threadId"] == thread_id
+                        && p["turnId"] == turn_id
+                        && p["namespace"].is_null()
+                        && p["tool"] == "computer"
+                }) {
+                    let result = match ui.call(p, ctl) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            self.seq += 1;
+                            let _ = self.send(&json!({"id":self.seq,"method":"turn/interrupt","params":{"threadId":thread_id,"turnId":turn_id}}));
+                            return Err(error);
+                        }
+                    };
+                    self.send(&json!({"id":msg["id"],"result":result}))?;
+                } else {
+                    self.unavailable(&msg)?;
+                }
+                continue;
+            }
             if p["threadId"] != thread_id
                 || p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str()) != Some(turn_id)
             {
@@ -250,6 +293,9 @@ impl Rpc {
                     let mut output = json!({"answer":text,"patch_files":files});
                     if !usage.is_null() {
                         output["usage"] = usage
+                    }
+                    if let Some(ui) = &computer {
+                        ui.finish(&mut output)?;
                     }
                     return Ok(output);
                 }

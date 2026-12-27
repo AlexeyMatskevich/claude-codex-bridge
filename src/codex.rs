@@ -1,4 +1,4 @@
-use crate::{prompts, rpc::Rpc, tools, Config, Control, Work};
+use crate::{computer, prompts, rpc::Rpc, tools, Config, Control, Work};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -188,7 +188,8 @@ pub fn execute(work: &Work, ctl: &mut Control) -> Result<Value> {
         None
     };
     let cwd = temp.as_ref().map(|t| t.path()).unwrap_or(&work.cwd);
-    let mut rpc = Rpc::start(&work.config, cwd, blind)?;
+    let live = computer::validate(args)?;
+    let mut rpc = Rpc::start(&work.config, cwd, blind || live)?;
     let existing = args["session_id"].as_str();
     let prior = if let Some(id) = existing {
         ensure!(!blind, "First use requires a fresh thread");
@@ -270,6 +271,9 @@ pub fn execute(work: &Work, ctl: &mut Control) -> Result<Value> {
             }
         }
     }
+    if live {
+        computer::configure(&mut params, blind);
+    }
     ctl.check("opening_thread")?;
     let response = rpc.call(
         if existing.is_some() {
@@ -328,14 +332,25 @@ pub fn execute(work: &Work, ctl: &mut Control) -> Result<Value> {
             true,
             json!({"threadId":id,"target":tools::review_target(args)?,"delivery":"inline"}),
             ctl,
+            None,
         );
     }
     let mut request = json!({"threadId":id,"model":response["model"],"effort":effective});
-    if blind {
+    if blind && live {
+        let goal = args["goal"]
+            .as_str()
+            .unwrap_or("Explore the interface and report your first impressions.");
+        input = json!([{"type":"text","text":goal}]);
+    } else if blind {
         return observe(&mut rpc, work, ctl, request);
     }
     request["input"] = input;
-    rpc.turn(false, request, ctl)
+    rpc.turn(
+        false,
+        request,
+        ctl,
+        live.then(|| computer::Computer::new(work)),
+    )
 }
 
 fn image(cwd: &Path, name: &str) -> Result<Value> {
@@ -379,7 +394,7 @@ fn observe(rpc: &mut Rpc, work: &Work, ctl: &mut Control, request: Value) -> Res
         }
         let mut next_request = request.clone();
         next_request["input"] = Value::Array(input);
-        let mut output = rpc.turn(false, next_request, ctl)?;
+        let mut output = rpc.turn(false, next_request, ctl, None)?;
         if finish {
             return Ok(output);
         }

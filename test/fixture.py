@@ -43,10 +43,14 @@ def models():
 def start_thread(p):
     old = load(p["threadId"]) if p.get("threadId") else {}
     isolated = p.get("isolatedDynamicTools", False)
+    tools = p.get("dynamicTools", [])
+    if tools:
+        assert not old and len(tools) == 1
+        assert tools[0]["type"] == "function" and tools[0]["name"] == "computer"
     if isolated:
         assert not old and p.get("ephemeral") is True and not p.get("projectId")
         assert p.get("baseInstructions") and p.get("developerInstructions")
-        assert p.get("environments") == [] and p.get("dynamicTools") == []
+        assert p.get("environments") == [] and p.get("dynamicTools") == tools
         assert not (cwd / "AGENTS.md").exists()
     model = p.get("model") or old.get("model") or "mock-1"
     effort = (p.get("config") or {}).get("model_reasoning_effort")
@@ -73,7 +77,7 @@ def start_thread(p):
         "approvalsReviewer": "user", "instructionSources": [],
         "isolatedDynamicTools": isolated and not (home / ".unsupported").exists(),
     }
-    save({**record, "instructions": p.get("developerInstructions")})
+    save({**record, "instructions": p.get("developerInstructions"), "computer": bool(tools)})
     if p.get("excludeTurns"):
         thread["turns"] = []
     return record
@@ -81,6 +85,37 @@ def start_thread(p):
 
 def first_text(items):
     return next((i["text"] for i in items if i["type"] == "text"), None)
+
+
+def operate(thread, turn_id, isolated):
+    """Play a user who can choose a target only from the latest visible controls."""
+    def call(want_success=True, **arguments):
+        key = uid()
+        send({"id": key, "method": "item/tool/call", "params": {
+            "threadId": thread["id"], "turnId": turn_id, "callId": uid(),
+            "tool": "computer", "arguments": arguments,
+        }})
+        message = json.loads(sys.stdin.readline())
+        assert message["id"] == key and message["result"]["success"] is want_success
+        return message["result"]["contentItems"][0]["text"]
+
+    call(False, action="click", element="7", expectation="Open")
+    first = call(action="view")
+    if isolated:
+        call(False, action="click", element="atspi:1" if "atspi:" in first else "7")
+    assert "Open" in first and "Unrelated" not in first
+    native = "atspi:" in first
+    if not native:
+        call(False, action="click", element="8", expectation="Open")
+    call(action="click", element="atspi:1" if native else "7", expectation="Open the form")
+    if (home / ".skip-refresh").exists():
+        return "unverified"
+    second = call(action="view")
+    assert "Form" in second
+    if native:
+        call(action="type", element="atspi:2", text="Draft", expectation="Fill in the name")
+        assert "Draft" in call(action="view")
+    return "typed" if native else "opened"
 
 
 def turn(method, p, reply):
@@ -135,6 +170,13 @@ def turn(method, p, reply):
                 "previous": previous, "instructions": record["instructions"],
                 "isolated": record["isolatedDynamicTools"],
             }
+            if record["computer"]:
+                try:
+                    response["computer"] = operate(thread, current["id"], record["isolatedDynamicTools"])
+                except (AssertionError, KeyError, IndexError, ValueError):
+                    current.update(status="failed", error={"message": "Computer check failed"})
+                    notify("turn/completed", turn=current)
+                    return
             item = {"type": "agentMessage", "id": uid(), "phase": "final_answer",
                     "text": json.dumps(response, ensure_ascii=False)}
         current["items"].append(item)
