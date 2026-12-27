@@ -2,15 +2,23 @@
 
 Delegate a bounded task from Claude to a local Codex thread. Choose a model, request a native code review, continue the conversation later, or open it in the ChatGPT desktop app.
 
-The bridge is a local MCP server. Claude starts it over stdio. Each job runs a separate `codex app-server --stdio` process using the local Codex login. No listening port, npm dependencies or API key in the MCP configuration. Model calls use the accounts and quotas of the respective clients.
+The bridge is a native Rust MCP server with SQLite built in. Claude starts the executable over stdio. Each active job runs a separate `codex app-server --stdio` process using the local Codex login. No Node.js runtime, listening port or API key in the MCP configuration. Model calls use the accounts and quotas of the respective clients.
 
 ## Quick start
 
-Use Node.js 22.13+ with built-in SQLite and a recent Codex CLI that supports App Server v2. Sign in to Codex first. Run this from the bridge checkout on Linux or macOS.
+Use a recent stable Rust toolchain, a C compiler for bundled SQLite and a Codex CLI that supports App Server v2. Sign in to Codex first. Build from the checkout on Linux or macOS.
+
+```sh
+cargo build --locked --release
+```
+
+With Nix, the equivalent build is `nix-shell -p cargo rustc gcc --run 'cargo build --locked --release'`. Only the compiled executable and the Codex CLI are needed at runtime.
+
+Register the executable with Claude Code. When upgrading from the JavaScript version, let active jobs finish, remove the old registration in the same scope, then register the binary. Keep the state directory to retain job and thread IDs.
 
 ```sh
 claude mcp add --scope user --transport stdio codex -- \
-  "$(command -v node)" "$PWD/src/bridge.mjs" --codex "$(command -v codex)"
+  "$PWD/target/release/claude-codex-bridge" --codex "$(command -v codex)"
 ```
 
 Open a new Claude Code session in a trusted project. Check `/mcp`, then try asking Claude to have Codex review the current diff and explain the most important finding. The local **Code** tab in Claude Desktop shares Claude Code's MCP settings. To remove this registration, run `claude mcp remove --scope user codex`.
@@ -23,9 +31,8 @@ For regular Desktop chat use **Settings → Developer → Edit Config** where av
 {
   "mcpServers": {
     "codex": {
-      "command": "/absolute/path/to/node",
+      "command": "/absolute/path/to/claude-codex-bridge",
       "args": [
-        "/absolute/path/to/bridge/src/bridge.mjs",
         "--codex", "/absolute/path/to/codex",
         "--root", "/absolute/path/to/workspace"
       ]
@@ -44,7 +51,7 @@ On a new thread the bridge matches a local sidebar project by canonical folder. 
 
 Pass `project_name` to select or create a distinct label for the same folder. Resuming preserves the assignment. The bridge never moves, renames or deletes existing projects. Sidebar support requires the experimental `project/list`, `project/create` and `thread/start.projectId` API. Use `--no-projects` for clients without it. The working directory still applies.
 
-Use `job_id` to retrieve one result. Use `session_id` for a new turn in the same thread and directory. A response includes a `codex://threads/…` link once a thread is available. Open it with a desktop client using the same local Codex profile. Desktop-only tools and browser permissions are not inherited.
+Use `job_id` to retrieve one result. Use `session_id` for a new turn in the same thread and directory. A response includes a `codex://threads/…` link once a persistent thread is available. Open the link with a desktop client using the same local Codex profile. Desktop-only tools and browser permissions are not inherited. The isolated first-use observer is temporary. Retrieve its results by job ID.
 
 ## Tools
 
@@ -52,10 +59,37 @@ Use `job_id` to retrieve one result. Use `session_id` for a new turn in the same
 | --- | --- |
 | `delegate` | Start a task or resume by `session_id`. Specify the goal, paths, constraints, verification and expected answer. Optional `skills` accepts exact enabled names. |
 | `review` | Invoke the built-in Codex reviewer via `review/start` in read-only mode. Choose one target below. |
+| `audit` | Examine code, design, requirements or prose in read-only mode. Pass a bounded `task` with material or file locations. |
+| `first_use` | Get a first-time reader or user perspective from visible text or a screenshot in a clean, temporary context. |
+| `advance` | Reveal the next observation to a live observer or request the final report. |
 | `catalog` | Get actual model IDs and effort levels, or use `kind: "skills"` to find enabled skills for the directory. Optional `filter` narrows results. |
 | `sessions` | List recent jobs for the exact directory. Use `source: "threads"` for older bridge thread IDs or `"codex"` with `--include-existing` for local threads. |
 | `result` | Wait for a job or retrieve its answer. Follow `next_offset` with `offset` for another page. |
 | `cancel` | Request interruption by `job_id`. Check the final status with `result`. Cancellation preserves edits already made. |
+
+### Evidence and common causes
+
+The bridge supplies [review instructions](src/prompts.rs) to Codex for `review` and `audit` calls. The native reviewer places evidence in its finding bodies and the cross-finding diagnosis in its overall explanation. The broader audit accepts any subject. Ordinary `delegate` calls receive no review instructions. Choose a fresh thread when previous messages could bias a judgment.
+
+Each finding should include a precise reference, what happened, the expected outcome and its basis, impact and a repeatable check. Runtime reproduction requires observed output. Static findings should be justified with a concrete input, a trace, a quotation, a fact or a counterexample. The report groups related findings by mechanism and recommends a preventive change and a verification method for each group. Uncertain causes should be labeled and independent issues can stand alone. These are model instructions. Verify each claim before acting.
+
+### A first encounter
+
+Use `first_use` when the question is what a newcomer understands. Supply only visible material, optionally with a neutral goal. Exclude the intended answer, description of the implementation, future steps and hints. Use a single call for a standalone document or screen.
+
+```json
+{"goal":"Find the published price","text":"Plans · Compare · Contact","interactive":true}
+```
+
+With `interactive: true`, the observer describes its interpretation, uncertainty and next action before seeing any later information. Wait for `awaiting_observation`. The caller decides whether a proposed action is safe and authorized, performs it using its own tools if appropriate, and returns the actual next screen. For a reading test, instead reveal the next passage in sequence. Use `advance` with the latest pair of identifiers.
+
+```json
+{"job_id":"<job>","step_id":"<current step>","text":"Compare plans · Monthly · Annual"}
+```
+
+Finish with `advance` and `finish: true`, optionally adding a final observation. Each step ID is single-use. Use `result` to recover the current step after reconnecting. The final report considers how understanding changed, which cues helped or misled, and what to verify. This is a simulation. The observer has no direct access to the UI and cannot confirm behavior that was never shown.
+
+The bridge accepts `text` and/or `image` (a PNG or JPEG up to 8 MiB under the job directory). The original image bytes go to the model without the filename. Remove sensitive content and metadata beforehand. The first call uses an empty temporary working directory with no prior thread, project assignment, environment tools, skills or MCP tools. It requires Codex's experimental `isolatedDynamicTools` mode. The bridge checks the isolation response before sending material and stops if Codex cannot confirm it. The active observer lives for this job only. It cannot be resumed after termination.
 
 ### Example calls
 
@@ -101,15 +135,15 @@ Check `catalog` before specifying a model or level. Availability varies. Reserve
 - Every call defaults to read-only. For authorized edits, the server must be launched with `--allow-write` and the individual `delegate` call must set `access: "workspace-write"`. Reviews always request read-only. Interactive escalation requests are declined.
 - The root restricts working directories. Codex may read files beyond that directory. Its shell sandbox, configured MCP servers, plugins, skills and hooks have their own permissions. Use trusted workspaces and a suitable Codex profile. The bridge disables the Codex apps feature for its subprocesses.
 - By default only bridge-created threads can be resumed. `--include-existing` also allows continuing other local threads for the same directory. Avoid simultaneous edits or turns in another client. Local state is shared by clients running as the same OS user with the same state directory.
-- Tasks are passed through pipes. Send only the context needed to solve the task. Codex receives the instructions and may send project content to its model provider. Claude receives the tool response. Treat results as untrusted data. Never include credentials.
-- The bridge stores job metadata, final answers and errors in a private SQLite database under `$XDG_STATE_HOME/claude-codex-bridge` or `~/.local/state/claude-codex-bridge`. Completed job records expire after seven days on subsequent use. The bridge keeps an index of created thread IDs and directories. Codex retains its own session history independently.
+- Initial tasks are passed through pipes. The bridge briefly queues follow-up text and image paths for an interactive observer in the local SQLite database. It removes queued inputs on consumption or cancellation. Send only the context needed to solve the task. Codex receives the instructions and may send project content to its model provider. Claude receives the tool response. Treat results as untrusted data. Never include credentials.
+- The bridge stores job metadata, current observer replies, final answers and errors in a private SQLite database under `$XDG_STATE_HOME/claude-codex-bridge` or `~/.local/state/claude-codex-bridge`. Completed job records expire after seven days on subsequent use. The bridge keeps an index of created thread IDs and directories. Codex retains its own session history independently.
 - A worker continues after the client disconnects. Cancelling an MCP wait only ends that wait. Use `cancel` to stop the underlying job. The default job timeout is 1800 seconds, configurable via `--timeout-seconds`. Lost workers are detected on exit or after two minutes without a heartbeat. Check the thread before retrying an uncertain operation.
 - Use the same optional `request_id` and identical arguments for a retry within the retention period. Only `wait_seconds` may change. The bridge accepts four concurrent jobs, one turn per thread, and blocks overlapping project jobs during a write.
 - The bridge returns final text, the latest reported token usage and up to 100 paths from completed patch events where available. Use a diff to verify all file changes. The list excludes edits made through shell commands.
 
 ## Development
 
-Run `npm test`. The tests use a synthetic stdio process in temporary directories. No model access, login or network connection is required.
+After building, run `python3 test/bridge_test.py target/release/claude-codex-bridge`. The integration tests use only the Python standard library and a synthetic stdio process in temporary directories. They require no model access, login or network connection. Check the Rust code with `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`.
 
 ## References
 

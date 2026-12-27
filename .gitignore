@@ -1,8 +1,9 @@
 *
 !/.gitignore
 !/README.md
-!/package.json
+!/Cargo.toml
+!/Cargo.lock
 !/src/
-!/src/*.mjs
+!/src/*.rs
 !/test/
-!/test/*.mjs
+!/test/*.py
