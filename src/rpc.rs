@@ -15,7 +15,9 @@ pub fn info() -> Value {
     json!({"name":env!("CARGO_PKG_NAME"),"version":env!("CARGO_PKG_VERSION")})
 }
 
-pub struct Rpc {
+pub struct Rpc<'a> {
+    control: Option<&'a Control<'a>>,
+    discovery_deadline: Instant,
     child: Child,
     input: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -23,7 +25,7 @@ pub struct Rpc {
     early: VecDeque<Value>,
 }
 
-impl Drop for Rpc {
+impl Drop for Rpc<'_> {
     fn drop(&mut self) {
         self.input.take();
         for _ in 0..40 {
@@ -37,8 +39,13 @@ impl Drop for Rpc {
     }
 }
 
-impl Rpc {
-    pub fn start(config: &Config, cwd: &Path, experimental: bool) -> Result<Self> {
+impl<'a> Rpc<'a> {
+    pub fn start(
+        config: &Config,
+        cwd: &Path,
+        experimental: bool,
+        control: Option<&'a Control<'a>>,
+    ) -> Result<Self> {
         let mut child = command(&config.codex)
             .args(["app-server", "--stdio", "--disable", "apps"])
             .current_dir(cwd)
@@ -56,6 +63,8 @@ impl Rpc {
             }
         });
         let mut rpc = Self {
+            control,
+            discovery_deadline: Instant::now() + Duration::from_secs(30),
             child,
             input,
             lines,
@@ -107,8 +116,14 @@ impl Rpc {
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.seq += 1;
         self.send(&json!({"id":self.seq,"method":method,"params":params}))?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
+        // Only a synchronous MCP catalog/list request has a response budget.
+        // Workers remain cancellable even before a turn ID is available.
+        loop {
+            if let Some(ctl) = self.control {
+                ctl.check(method)?;
+            } else if Instant::now() >= self.discovery_deadline {
+                bail!("Codex discovery timed out.");
+            }
             let Some(mut msg) = self.receive()? else {
                 continue;
             };
@@ -143,7 +158,6 @@ impl Rpc {
                 self.early.push_back(msg);
             }
         }
-        bail!("{method} timed out. Check the session before retrying.")
     }
 
     pub fn list(&mut self, method: &str, mut params: Value, count: usize) -> Result<Vec<Value>> {
@@ -175,7 +189,7 @@ impl Rpc {
         &mut self,
         review: bool,
         params: Value,
-        ctl: &mut Control,
+        ctl: &Control,
         mut computer: Option<Computer<'_>>,
     ) -> Result<Value> {
         ctl.check("starting_turn")?;

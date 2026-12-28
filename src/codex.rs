@@ -26,7 +26,7 @@ fn short(v: &Value) -> String {
 }
 
 pub fn discover(config: &Config, cwd: &Path, args: &Value) -> Result<Value> {
-    let mut rpc = Rpc::start(config, cwd, false)?;
+    let mut rpc = Rpc::start(config, cwd, false, None)?;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let limit = args["limit"].as_u64().unwrap_or(15) as usize;
     let entries: Vec<Value> = if args["source"] == "codex" {
@@ -177,7 +177,7 @@ fn supported(model: &Value, effort: &str) -> bool {
     array(&model["supportedReasoningEfforts"]).any(|v| v["reasoningEffort"] == effort)
 }
 
-pub fn execute(work: &Work, ctl: &mut Control) -> Result<Value> {
+pub fn execute(work: &Work, ctl: &Control) -> Result<Value> {
     let args = &work.args;
     let review = work.kind == "review";
     let blind = work.kind == "first_use";
@@ -189,7 +189,7 @@ pub fn execute(work: &Work, ctl: &mut Control) -> Result<Value> {
     };
     let cwd = temp.as_ref().map(|t| t.path()).unwrap_or(&work.cwd);
     let live = computer::validate(args)?;
-    let mut rpc = Rpc::start(&work.config, cwd, blind || live)?;
+    let mut rpc = Rpc::start(&work.config, cwd, blind || live, Some(ctl))?;
     let existing = args["session_id"].as_str();
     let prior = if let Some(id) = existing {
         ensure!(!blind, "First use requires a fresh thread");
@@ -375,7 +375,7 @@ fn image(cwd: &Path, name: &str) -> Result<Value> {
     Ok(json!({"type":"image","url":format!("data:image/{mime};base64,{}",STANDARD.encode(bytes))}))
 }
 
-fn observe(rpc: &mut Rpc, work: &Work, ctl: &mut Control, request: Value) -> Result<Value> {
+fn observe(rpc: &mut Rpc, work: &Work, ctl: &Control, request: Value) -> Result<Value> {
     let mut step = work.args.clone();
     let mut finish = step["interactive"] != true;
     loop {

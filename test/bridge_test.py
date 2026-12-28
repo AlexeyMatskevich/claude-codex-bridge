@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 FIXTURE = Path(__file__).resolve().with_name("fixture.py")
@@ -17,6 +19,8 @@ DRIVER = FIXTURE.with_name("atspi.py")
 NATIVE = ("--atspi", DRIVER, "--zenity", DRIVER)
 APP = {"app": "noTEBook", "window": "Public"}
 BROWSER = {"browser": "iab", "url": "https://example.org/"}
+PROTOCOL = "2026-07-28"
+TASKS = "io.modelcontextprotocol/tasks"
 
 
 class Client:
@@ -61,6 +65,24 @@ class Client:
             raise AssertionError(f"Unexpected JSON-RPC response for {method}")
         return msg
 
+    def modern(self, method, params=None, *, tasks=True):
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+            "io.modelcontextprotocol/clientInfo": {"name": "tester", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {TASKS: {}}} if tasks else {},
+        }
+        return self.rpc(method, {"_meta": meta, **(params or {})})
+
+    def await_task(self, key):
+        deadline = time.monotonic() + 10
+        while True:
+            result = self.modern("tasks/get", key)["result"]
+            if result["status"] != "working":
+                return result
+            if time.monotonic() >= deadline:
+                raise AssertionError("Task did not reach a terminal state")
+            time.sleep(0.05)
+
     def call(self, name, args=None, fail=False):
         msg = self.rpc("tools/call", {"name": name, "arguments": args or {}})
         result = msg["result"]
@@ -93,9 +115,13 @@ class BridgeTest(unittest.TestCase):
         self.root.mkdir()
         self.db = self.home / "claude-codex-bridge" / "jobs.sqlite"
 
-    def connect(self, *flags, project=None):
-        client = Client(self.root, flags, project)
+    def client(self, *flags, project=None, root=None):
+        client = Client(root or self.root, flags, project)
         self.addCleanup(client.close)
+        return client
+
+    def connect(self, *flags, project=None):
+        client = self.client(*flags, project=project)
         self.assertEqual(client.rpc("unknown")["error"]["code"], -32601)
         hello = client.rpc("initialize", {
             "protocolVersion": "2025-11-25", "capabilities": {},
@@ -105,7 +131,150 @@ class BridgeTest(unittest.TestCase):
         client.send("notifications/initialized", notify=True)
         return client
 
+    def test_task_discovery_restart_and_result(self):
+        a = self.client()
+        info = a.modern("server/discover")["result"]
+        self.assertIn(PROTOCOL, info["supportedVersions"])
+        self.assertIn(TASKS, info["capabilities"]["extensions"])
+        self.assertEqual(info["resultType"], "complete")
+        self.assertTrue(a.modern("tools/list")["result"]["tools"])
+        request = {"name": "delegate", "arguments": {
+            "task": "wait for release", "effort": "persistent", "request_id": "once",
+        }}
+        task = a.modern("tools/call", request)["result"]
+        self.assertEqual(task["resultType"], "task")
+        self.assertEqual(task["status"], "working")
+        self.assertIsNone(task["ttlMs"])
+        self.assertGreater(task["pollIntervalMs"], 0)
+        self.assertIn("hours", task["statusMessage"])
+        key = {"taskId": task["taskId"]}
+        # Claude can interrupt the stdio server on disconnect.
+        a.process.send_signal(signal.SIGINT)
+        a.close()
+
+        b = self.client()
+        running = b.modern("tasks/get", key)["result"]
+        self.assertEqual(running["resultType"], "complete")
+        self.assertEqual(running["status"], "working")
+        self.assertEqual(running["createdAt"], task["createdAt"])
+        self.assertTrue(running["lastUpdatedAt"])
+        self.assertEqual(b.modern("tools/call", request)["result"]["taskId"], key["taskId"])
+        legacy = self.connect()
+        job_id = legacy.call("sessions")["items"][0]["job_id"]
+        self.assertEqual(job_id, key["taskId"])
+        job = legacy.call("result", {"job_id": job_id, "wait_seconds": 1})
+        self.assertEqual(job["status"], "running")
+        self.assertIn("hours", job["time_hint"])
+        # Simulate several days elapsed, including a suspend longer than the
+        # heartbeat grace period. A live worker must still own the reservation.
+        age = 9 * 86400_000
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE jobs SET created=created-?, updated=updated-? WHERE id=?",
+                       (age, age, job_id))
+        resumed = b.modern("tasks/get", key)["result"]
+        self.assertEqual(resumed["status"], "working")
+        self.assertIsNone(resumed["ttlMs"])
+        self.assertGreater(resumed["pollIntervalMs"], task["pollIntervalMs"])
+        (self.home / ".release").touch()
+        done = b.await_task(key)
+        self.assertEqual(done["resultType"], "complete")
+        self.assertEqual(done["status"], "completed")
+        self.assertGreaterEqual(done["ttlMs"], age + 7 * 86400_000)
+        self.assertEqual(done["result"]["resultType"], "complete")
+        self.assertFalse(done["result"].get("isError"))
+        answer = json.loads(done["result"]["content"][0]["text"])
+        self.assertEqual(answer["job_id"], job_id)
+        self.assertEqual(answer["effort"], "persistent")
+        self.assertGreaterEqual(answer["elapsed_ms"], age)
+        b.close()
+        legacy.close()
+        self.assertEqual(self.connect().call("result", {"job_id": job_id})["answer"], answer["answer"])
+
+    def test_task_cancellation_and_scope(self):
+        client = self.client()
+        task = client.modern("tools/call", {
+            "name": "delegate", "arguments": {"task": "slow"},
+        })["result"]
+        key = {"taskId": task["taskId"]}
+        other_root = self.home / "other"
+        other_root.mkdir()
+        other = self.client(root=other_root)
+        update = {**key, "inputResponses": {"unknown": {"resultType": "complete"}}}
+        self.assertEqual(client.modern("tasks/update", update)["result"], {"resultType": "complete"})
+        self.assertEqual(client.modern("tasks/update", key)["error"]["code"], -32602)
+        self.assertEqual(other.modern("tasks/update", update)["error"]["code"], -32602)
+        for method in ("tasks/get", "tasks/cancel"):
+            self.assertEqual(other.modern(method, key)["error"]["code"], -32602)
+            self.assertEqual(client.modern(method, {"taskId": "missing"})["error"]["code"], -32602)
+        self.assertEqual(client.modern("tasks/get", key)["result"]["status"], "working")
+        ack = client.modern("tasks/cancel", key)["result"]
+        self.assertEqual(ack["resultType"], "complete")
+        self.assertEqual(client.await_task(key)["status"], "cancelled")
+        self.assertEqual(self.connect().call("result", {"job_id": key["taskId"]})["status"], "cancelled")
+
+    def test_task_version_and_legacy_wait_cancellation(self):
+        client = self.connect()
+        unknown = client.rpc("server/discover", {
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "unknown"},
+        })["error"]
+        self.assertEqual(unknown["code"], -32022)
+        self.assertIn(PROTOCOL, unknown["data"]["supported"])
+        job = client.call("delegate", {"task": "slow", "wait_seconds": 0, "effort": "high"})
+        self.assertIn("minutes", job["time_hint"])
+        key = {"job_id": job["job_id"]}
+        self.assertEqual(client.modern("tasks/get", {"taskId": key["job_id"]})["error"]["code"], -32602)
+        wait = client.send("tools/call", {"name": "result", "arguments": {**key, "wait_seconds": 40}})
+        client.send("notifications/cancelled", {"requestId": wait}, notify=True)
+        self.assertEqual(client.call("result", {**key, "wait_seconds": 0})["status"], "running")
+        client.call("cancel", key)
+        self.assertEqual(client.call("result", key)["status"], "cancelled")
+
+    def test_other_background_tools_and_retention(self):
+        client = self.client(*NATIVE)
+        for name, arguments in (("review", {}), ("audit", {"task": "Check"}),
+                                ("first_use", {"text": "Hello"}), ("first_use", APP)):
+            task = client.modern("tools/call", {"name": name, "arguments": arguments})["result"]
+            key = {"taskId": task["taskId"]}
+            done = client.await_task(key)
+            self.assertFalse(done["result"]["isError"])
+            self.assertEqual(done["status"], "completed")
+            self.assertEqual(client.modern("tasks/get", key)["result"], done)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE jobs SET updated=updated-?", (8 * 86400_000,))
+        self.assertEqual(client.modern("tasks/get", key)["error"]["code"], -32602)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM mcp_tasks").fetchone()[0], 0)
+
+    def test_task_tool_error_is_a_completed_call(self):
+        client = self.client()
+        task = client.modern("tools/call", {
+            "name": "delegate", "arguments": {"task": "fail"},
+        })["result"]
+        done = client.await_task({"taskId": task["taskId"]})
+        self.assertEqual(done["status"], "completed")
+        self.assertTrue(done["result"]["isError"])
+        self.assertIn("Synthetic", done["result"]["content"][0]["text"])
+
+    def test_tasks_require_per_call_opt_in_and_independent_work(self):
+        client = self.client("--browser-relay")
+        client.modern("server/discover")
+        for name, args, enabled, status in (
+            ("delegate", {"task": "Quick"}, False, "completed"),
+            ("first_use", {"text": "Start", "interactive": True}, True, "awaiting_observation"),
+            ("delegate", {"task": "Open", **BROWSER}, True, "awaiting_browser"),
+        ):
+            reply = client.modern("tools/call", {"name": name, "arguments": args}, tasks=enabled)["result"]
+            self.assertEqual(reply["resultType"], "complete")
+            job = json.loads(reply["content"][0]["text"])
+            self.assertEqual(job["status"], status)
+            if status != "completed":
+                key = {"job_id": job["job_id"]}
+                legacy = self.connect("--browser-relay")
+                legacy.call("cancel", key)
+                self.assertEqual(legacy.call("result", key)["status"], "cancelled")
+
     def test_discovery_and_rejected_inputs(self):
+        self.assertNotIn("--timeout-seconds", subprocess.check_output([BINARY, "--help"], text=True))
         client = self.connect()
         call = client.call
         tools = client.rpc("tools/list")["result"]["tools"]
@@ -115,7 +284,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(props["access"]["enum"], ["read-only"])
         self.assertEqual(call("catalog", {"filter": "mock-2"})["items"][0]["efforts"], ["low"])
         self.assertEqual([s["name"] for s in call("catalog", {"kind": "skills"})["items"]], ["format"])
-        for args in ({}, {"task": "x", "access": "workspace-write"},
+        for args in ({}, {"task": "x", "access": "workspace-write"}, {"task": "x", "wait_seconds": 41},
                      {"task": "x", "cwd": ".."}, {"task": "x", "unsafe": True}):
             call("delegate", args, fail=True)
         for args in ({"model": "unknown"}, {"skills": ["disabled"]},

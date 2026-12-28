@@ -1,6 +1,6 @@
 # Claude Codex Bridge
 
-Delegate a bounded task from Claude to a local Codex thread. Choose a model, request a native code review, continue the conversation later, or open it in the ChatGPT desktop app.
+Delegate a scoped task from Claude to a local Codex thread. Choose a model, request a native code review, continue the conversation later, or open it in the ChatGPT desktop app.
 
 The bridge is a native Rust MCP server with SQLite built in. Claude starts the executable over stdio. Each active job runs a separate `codex app-server --stdio` process using the local Codex login. No Node.js runtime, listening port or API key in the MCP configuration. Model calls use the accounts and quotas of the respective clients.
 
@@ -52,6 +52,30 @@ On a new thread the bridge matches a local sidebar project by canonical folder. 
 Pass `project_name` to select or create a distinct label for the same folder. Resuming preserves the assignment. The bridge never moves, renames or deletes existing projects. Sidebar support requires the experimental `project/list`, `project/create` and `thread/start.projectId` API. Use `--no-projects` for clients without it. The working directory still applies.
 
 Use `job_id` to retrieve one result. Use `session_id` for a new turn in the same thread and directory. A response includes a `codex://threads/…` link once a persistent thread is available. Open the link with a desktop client using the same local Codex profile. Desktop-only tools and browser permissions are not inherited. The isolated first-use observer is temporary. Retrieve its results by job ID.
+
+## Background work and recovery
+
+Every effort level runs without a bridge execution deadline. A client can stop waiting or disconnect while the worker continues. The worker runs in a separate OS session and checkpoints its status in local SQLite. A machine shutdown, a killed worker or a failed Codex process can still interrupt work. The bridge never silently replays a job.
+
+### Claude Code
+
+With [MCP revision 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover), the bridge advertises the [Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks). When the client offers Tasks on a call, independent `delegate`, `review`, `audit` and `first_use` jobs return a task immediately. This includes native app work. Claude Code can track the task in `/tasks` and receive the answer in the original conversation. The server suggests polling every 2 seconds initially, then 10 seconds after 30 seconds of work and 30 seconds after five minutes.
+
+Use `claude --resume` to return to the same session with the same MCP configuration. If the client has stopped tracking a task, use the recovery steps below. The MCP `taskId` and the bridge `job_id` are identical. Both identify a single job and remain subject to the project and thread access checks. Use `tasks/cancel` or the `cancel` tool to stop work. Cancellation is cooperative. Check the final state before retrying.
+
+After an upgrade, check the protocol in `/mcp`. If Claude Code cached the old connection, start it once with `MCP_PROTOCOL_NEGOTIATION=auto claude`. [Claude Code documents which sessions support Tasks](https://code.claude.com/docs/en/mcp#what-a-call-needs-to-become-an-mcp-task).
+
+### Desktop chat and other clients
+
+Registrations from [claude_desktop_config.json](https://code.claude.com/docs/en/mcp#mcp-tasks-in-vs-code-and-the-desktop-app) and calls without the Tasks extension use ordinary tool replies. Browser relay jobs and manual `interactive` observers also use ordinary replies so Claude can see and answer each pending step.
+
+1. Set `wait_seconds` to 0 for an immediate `job_id`. Otherwise the initial wait defaults to 10 seconds. A `result` call defaults to 20 seconds. Each wait accepts 0–40 seconds and can end earlier.
+2. Keep the ID. After restarting Claude, call `sessions` with the original task directory to recover a missing ID. Use the same OS account, state directory and project scope.
+3. Call `result` with `job_id`. For `running`, wait again later without resubmitting. Follow `next_offset` for long answers. For `awaiting_observation` or `awaiting_browser`, follow the corresponding instructions below.
+
+Active jobs have no expiration. Results are kept for seven days after the job ends. An unanswered interactive step can keep a job slot occupied until the caller responds or explicitly cancels it.
+
+**Upgrading from 0.3**. Remove `--timeout-seconds` and its argument if present. Restart the client to load the new executable. Existing workers continue with the version that launched them.
 
 ## Tools
 
@@ -164,12 +188,16 @@ For unrelated work omit `session_id`. To name a new group of tasks, set `project
 
 The tool descriptions give Claude the same guidance at call time. Claude and Codex have independent effort settings. Keep Claude's own setting unless you have an explicit reason to change it. For a new delegate, omitting both `model` and `effort` uses the local Codex configuration. A follow-up keeps the previous choices when available. Changing models without an explicit effort uses the new model's default.
 
-| Codex effort | Suggested use |
-| --- | --- |
-| `low` | A narrow lookup or a simple check |
-| `medium` | Routine implementation or explanation |
-| `high` | Subtle bugs and reviews spanning several modules |
-| `xhigh` | Complex interactions where more reasoning justifies the extra time and cost |
+The bridge gives Claude a rough planning estimate in `time_hint` or a task's `statusMessage`. The estimate is for the whole job. The result also includes measured `elapsed_ms`. Scope, tool calls, queueing and time spent waiting for input can change the duration considerably. These are planning suggestions, with no guaranteed completion time.
+
+| Codex effort | Suggested use | Time to allow |
+| --- | --- | --- |
+| `low` | A narrow lookup or a simple check | Seconds to a few minutes |
+| `medium` | Routine implementation or explanation | A few minutes |
+| `high` | Subtle bugs and reviews spanning several modules | Several to tens of minutes |
+| `xhigh` | Complex interactions | Tens of minutes or longer |
+| `max`, `ultra` | Extensive investigation | Tens of minutes to hours |
+| [`persistent`](https://openai.com/index/introducing-gpt-6-3-astra/) | Long autonomous work | Hours, sometimes more than a day |
 
 Check `catalog` before specifying a model or level. Availability varies. Reserve higher levels for an explicit request. Measure answer quality, elapsed time and token use on representative tasks.
 
@@ -180,7 +208,7 @@ Check `catalog` before specifying a model or level. Availability varies. Reserve
 - By default only bridge-created threads can be resumed. `--include-existing` also allows continuing other local threads for the same directory. Avoid simultaneous edits or turns in another client. Local state is shared by clients running as the same OS user with the same state directory.
 - Initial tasks are passed through pipes. The bridge briefly queues follow-up text and image paths for an interactive observer in the local SQLite database. It removes queued inputs on consumption or cancellation. Send only the context needed to solve the task. Codex receives the instructions and may send project content to its model provider. Claude receives the tool response. Treat results as untrusted data. Never include credentials.
 - The bridge stores job metadata, current observer replies, final answers and errors in a private SQLite database under `$XDG_STATE_HOME/claude-codex-bridge` or `~/.local/state/claude-codex-bridge`. Completed job records expire after seven days on subsequent use. The bridge keeps an index of created thread IDs and directories. Codex retains its own session history independently.
-- A worker continues after the client disconnects. Cancelling an MCP wait only ends that wait. Use `cancel` to stop the underlying job. The default job timeout is 1800 seconds, configurable via `--timeout-seconds`. Lost workers are detected on exit or after two minutes without a heartbeat. Check the thread before retrying an uncertain operation.
+- Cancelling an MCP wait only ends that wait. After two minutes without a heartbeat the bridge checks the worker's file lock before marking a job lost. Check the thread before retrying an uncertain operation.
 - Use the same optional `request_id` and identical arguments for a retry within the retention period. Only `wait_seconds` may change. The bridge accepts four concurrent jobs, one turn per thread, and blocks overlapping project jobs during a write.
 - The bridge returns final text, the latest reported token usage and up to 100 paths from completed patch events where available. Use a diff to verify all file changes. The list excludes edits made through shell commands.
 

@@ -147,7 +147,7 @@ impl<'a> Computer<'a> {
         }
     }
 
-    fn browser(&mut self, raw: &Value, ctl: &mut Control) -> Result<Value> {
+    fn browser(&mut self, raw: &Value, ctl: &Control) -> Result<Value> {
         let args = &self.work.args;
         let mut action = raw.clone();
         // The operator receives a mechanical instruction, never the observer's hypothesis.
@@ -174,7 +174,7 @@ impl<'a> Computer<'a> {
         }
     }
 
-    pub fn call(&mut self, p: &Value, ctl: &mut Control) -> Result<Value> {
+    pub fn call(&mut self, p: &Value, ctl: &Control) -> Result<Value> {
         ctl.check("computer")?;
         ensure!(self.seen.len() < LIMIT, "Computer action limit reached.");
         let id = p["callId"].as_str().context("Missing call ID")?;

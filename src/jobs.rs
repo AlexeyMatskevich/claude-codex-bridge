@@ -4,13 +4,29 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, Transact
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{DirBuilder, OpenOptions},
-    path::Path,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::ErrorKind,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+pub const RETENTION_MS: i64 = 7 * 86_400_000;
+
+// A paused worker (for example during system suspend) still owns its file lock.
+// The OS releases the lock even if the worker is killed after Claude disconnects.
+pub struct WorkerLease {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 const COLUMNS: &str = "id AS job_id, kind, access, cwd, external, project_id, project_name,
     session AS session_id, turn AS turn_id, model, effort, activity,
@@ -97,6 +113,10 @@ impl Jobs {
              CREATE UNIQUE INDEX IF NOT EXISTS busy_thread ON jobs(session)
                 WHERE status IN ('running','cancelling');
              CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS mcp_tasks (job TEXT PRIMARY KEY);
+             CREATE TRIGGER IF NOT EXISTS clear_task AFTER DELETE ON jobs BEGIN
+                 DELETE FROM mcp_tasks WHERE job=OLD.id;
+             END;
              CREATE TABLE IF NOT EXISTS observations (job TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TRIGGER IF NOT EXISTS clear_observation AFTER UPDATE OF status ON jobs
                 WHEN NEW.status != 'running' BEGIN
@@ -111,24 +131,68 @@ impl Jobs {
         Ok(jobs)
     }
 
+    fn lease_path(config: &Config, id: &str) -> Result<PathBuf> {
+        Ok(config.state.join(format!("{}.lock", Uuid::parse_str(id)?)))
+    }
+
+    pub fn worker_lease(config: &Config, id: &str) -> Result<WorkerLease> {
+        let path = Self::lease_path(config, id)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        // The launcher and worker may both hold this lock. Only the sweeper
+        // needs exclusive ownership to confirm that neither is still running.
+        file.try_lock_shared()?;
+        Ok(WorkerLease { _file: file, path })
+    }
+
     fn sweep(&self) -> Result<()> {
         let now = now_ms();
-        self.db.execute(
-            "UPDATE jobs SET status='lost', output=NULL, activity=NULL,
-             error='Worker stopped reporting. Inspect the session before retrying.'
-             WHERE status IN ('running','cancelling') AND updated < ?",
-            [now - 120_000],
+        // The grace period covers startup and workers from older versions.
+        // A stale heartbeat alone never expires a live worker.
+        let stale = now - 120_000;
+        let mut stmt = self.db.prepare(
+            "SELECT id FROM jobs WHERE status IN ('running','cancelling') AND updated < ?",
         )?;
+        let ids = stmt
+            .query_map([stale], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let path = Self::lease_path(&self.config, &id)?;
+            let _lease = match File::options().write(true).open(&path) {
+                Ok(file) => {
+                    if file.try_lock().is_err() {
+                        continue;
+                    }
+                    Some(WorkerLease { _file: file, path })
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            self.db.execute(
+                "UPDATE jobs SET status='lost', output=NULL, activity=NULL, updated=?,
+                 error='Worker exited. Inspect the session before retrying.'
+                 WHERE id=? AND status IN ('running','cancelling') AND updated < ?",
+                params![now, id, stale],
+            )?;
+        }
         self.db.execute(
             "DELETE FROM jobs WHERE status NOT IN ('running','cancelling') AND updated < ?",
-            [now - 7 * 86_400_000],
+            [now - RETENTION_MS],
         )?;
         Ok(())
     }
 
     // Scope every client-supplied ID before returning a result or changing a job.
     fn get(&self, id: &str) -> Result<Value> {
-        let sql = format!("SELECT {COLUMNS}, output, error FROM jobs WHERE id=?");
+        let sql = format!(
+            "SELECT {COLUMNS}, output, error, created, updated,
+            strftime('%Y-%m-%dT%H:%M:%fZ', updated / 1000.0, 'unixepoch') AS modified
+            FROM jobs WHERE id=?"
+        );
         let mut stmt = self.db.prepare_cached(&sql)?;
         let mut rows = stmt.query([id])?;
         let unavailable = "Job unavailable. Check sessions in the correct project.";
@@ -140,6 +204,18 @@ impl Jobs {
             "{unavailable}"
         );
         let mut result = summary(row)?;
+        let created: i64 = row.get("created")?;
+        let updated: i64 = row.get("updated")?;
+        result["updated"] = json!(row.get::<_, String>("modified")?);
+        let active = matches!(
+            result["status"].as_str(),
+            Some("running" | "cancelling" | "awaiting_observation" | "awaiting_browser")
+        );
+        let end = if active { now_ms() } else { updated };
+        result["elapsed_ms"] = json!((end - created).max(0));
+        if result["status"] == "running" {
+            result["time_hint"] = json!(crate::tools::time_hint(result["effort"].as_str()));
+        }
         ensure!(
             result["status"] != "awaiting_browser" || self.config.browser_relay,
             "This job requires a browser relay."
@@ -158,7 +234,13 @@ impl Jobs {
         Ok(result)
     }
 
-    pub fn reserve(&self, cwd: &Path, kind: &str, args: &Value) -> Result<(String, bool)> {
+    pub fn reserve(
+        &self,
+        cwd: &Path,
+        kind: &str,
+        args: &Value,
+        task: bool,
+    ) -> Result<(String, bool)> {
         ensure!(
             cwd.starts_with(&self.config.root),
             "Directory outside project root."
@@ -207,6 +289,9 @@ impl Jobs {
                     saved == fingerprint,
                     "request_id already used with different arguments."
                 );
+                if task {
+                    tx.execute("INSERT OR IGNORE INTO mcp_tasks(job) VALUES (?)", [&id])?;
+                }
                 tx.commit()?;
                 return Ok((id, false));
             }
@@ -251,10 +336,13 @@ impl Jobs {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         tx.execute(
-            "INSERT INTO jobs (id,cwd,kind,access,session,status,created,updated,retry,fingerprint,external)
-             VALUES (?,?,?,?,?,'running',?,?,?,?,?)",
-            params![id, folder, kind, access, session, now, now, retry, fingerprint, external],
+            "INSERT INTO jobs (id,cwd,kind,access,session,status,created,updated,retry,fingerprint,external,effort)
+             VALUES (?,?,?,?,?,'running',?,?,?,?,?,?)",
+            params![id, folder, kind, access, session, now, now, retry, fingerprint, external, args["effort"].as_str()],
         )?;
+        if task {
+            tx.execute("INSERT INTO mcp_tasks(job) VALUES (?)", [&id])?;
+        }
         tx.commit()?;
         Ok((id, true))
     }
@@ -323,7 +411,7 @@ impl Jobs {
         if status != "running" {
             return Ok(false);
         }
-        if now - updated < 2000 && prior.as_deref() == Some(activity) {
+        if now - updated < 30_000 && prior.as_deref() == Some(activity) {
             return Ok(true);
         }
         Ok(self.db.execute(
@@ -371,6 +459,17 @@ impl Jobs {
         Ok(result)
     }
 
+    pub fn task(&self, id: &str) -> Result<Value> {
+        let known: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mcp_tasks WHERE job=?)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(known, "Unknown task.");
+        // Reuse the ordinary project, external-thread and answer pagination checks.
+        self.result(id, &Value::Null, 0, &AtomicBool::new(false))
+    }
+
     pub fn list(&self, cwd: &Path, args: &Value) -> Result<Value> {
         ensure!(
             cwd.starts_with(&self.config.root),
@@ -407,8 +506,8 @@ impl Jobs {
     pub fn cancel(&self, id: &str) -> Result<Value> {
         self.get(id)?;
         self.db.execute(
-            "UPDATE jobs SET status='cancelling',output=NULL WHERE id=? AND status='running'",
-            [id],
+            "UPDATE jobs SET status='cancelling',output=NULL,activity=NULL,updated=? WHERE id=? AND status='running'",
+            params![now_ms(), id],
         )?;
         let sql = format!("SELECT {COLUMNS} FROM jobs WHERE id=?");
         Ok(self.db.query_row(&sql, [id], summary)?)

@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{sync_channel, Receiver, RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // Read a trusted package wrapper as data. Never evaluate shell syntax.
@@ -121,7 +121,7 @@ impl Native {
         zenity: &Path,
         app: &str,
         title: Option<&str>,
-        ctl: &mut Control<'_>,
+        ctl: &Control<'_>,
     ) -> Result<Self> {
         ensure!(
             driver.is_absolute() && zenity.is_absolute(),
@@ -204,7 +204,7 @@ impl Native {
         Ok(native)
     }
 
-    fn request(&mut self, command: &str, input: Value, ctl: &mut Control<'_>) -> Result<Value> {
+    fn request(&mut self, command: &str, input: Value, ctl: &Control<'_>) -> Result<Value> {
         ensure!(self.ready, "Native access closed for this job");
         ctl.check("computer")?;
         self.seq += 1;
@@ -212,17 +212,15 @@ impl Native {
             serde_json::to_vec(&json!({"id":self.seq,"command":command,"input":input}))?;
         frame.push(b'\n');
         ensure!(frame.len() <= 4096, "Native input too long");
-        // Leave the helper unusable on denial, protocol errors or timeout.
+        // Leave the helper unusable on denial, protocol errors or cancellation.
         self.ready = false;
         self.child
             .stdin
             .as_mut()
             .context("Missing helper input")?
             .write_all(&frame)?;
-        let deadline = Instant::now() + Duration::from_secs(90);
         let line = loop {
             ctl.check("computer")?;
-            ensure!(Instant::now() < deadline, "Native access timed out");
             match self.responses.recv_timeout(Duration::from_millis(200)) {
                 Ok(line) => break line,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -256,7 +254,7 @@ impl Native {
         self.ready
     }
 
-    pub fn act(&mut self, action: &Value, ctl: &mut Control<'_>) -> Result<Value> {
+    pub fn act(&mut self, action: &Value, ctl: &Control<'_>) -> Result<Value> {
         let targets = std::mem::take(&mut self.targets);
         let id = self.window.as_ref().context("Missing native window")?.id;
         let mut input = json!({"window":{"id":id}});

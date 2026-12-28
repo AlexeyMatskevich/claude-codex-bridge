@@ -28,7 +28,7 @@ def load(key):
 
 
 def models():
-    for n, levels in enumerate((["low", "medium", "high"], ["low"]), 1):
+    for n, levels in enumerate((["low", "medium", "high", "persistent"], ["low"]), 1):
         name = f"mock-{n}"
         yield {
             "id": name, "model": name, "displayName": name, "description": "Test model",
@@ -159,6 +159,12 @@ def turn(method, p, reply):
         thread["status"] = {"type": "active", "activeFlags": []}
         save(record)
         return
+    if text == "wait for release":
+        # Do not finish the turn until a new client has attached.
+        deadline = time.monotonic() + 15
+        while not (home / ".release").exists():
+            assert time.monotonic() < deadline and home.is_dir()
+            time.sleep(0.05)
     if text == "fail":
         current.update(status="failed", error={"message": "Synthetic failure"})
     else:
